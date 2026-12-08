@@ -1,6 +1,6 @@
 """
 Aplikasi Streamlit Web Terpadu: Operasional Batching Plant (app_web_terpadu_bp.py)
-Menggunakan Spreadsheet Google Sheets Saldo WIP yang sudah ada (via st.secrets) + Fallback Cache Lokal (.pkl)
+Menggunakan Spreadsheet Google Sheets (via st.secrets) + Fallback Cache Lokal (.pkl) & DB_Intergrasi Operasional BP.xlsx
 Menghubungkan Input Produksi Harian ke:
   1. Sisa Nilai Kontrak (SNK) — Cut-Off Cepat Bulanan Sep s.d Des 2026
   2. Produksi Bulanan
@@ -31,7 +31,6 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# Aktifkan True untuk mode web terproteksi; ubah ke False jika ingin bypass sementara saat tes lokal
 ENABLE_PASSWORD = True
 DEFAULT_OFFLINE_PASSWORD = "13102026"
 
@@ -78,7 +77,6 @@ FILE_GI = os.path.join(DATA_DIR, "data_pemakaian_bb.pkl")
 FILE_SOLAR = os.path.join(DATA_DIR, "data_pemakaian_solar.pkl")
 FILE_HARSAT_SOLAR = os.path.join(DATA_DIR, "harsat_solar_bulanan.pkl")
 
-# Memakai nama worksheet yang sudah ada di file Google Sheets Saldo WIP
 WS_MASTER_WIP = "Master WIP"
 WS_PROD = "Data Produksi"
 WS_PGI = "Data PGI"
@@ -198,7 +196,7 @@ def load_from_gsheet(ws_name, fallback_pkl):
                 df = pd.DataFrame(norm_rows, columns=headers)
                 df = df[~df.apply(lambda row: all(str(x).strip() == "" for x in row), axis=1)].reset_index(drop=True)
                 if not df.empty:
-                    save_local(df, fallback_pkl)
+                    save_pkl(df, fallback_pkl)
                     return df
         except Exception:
             pass
@@ -495,7 +493,7 @@ def read_uploaded_table(uploaded_file, preferred_sheet=None):
 # ==========================================
 # 3. NORMALISASI DATA
 # ==========================================
-def normalize_master_wip(df):
+def normalize_master_1(df):
     if df is None or df.empty:
         return pd.DataFrame()
     d = df.copy()
@@ -518,6 +516,8 @@ def normalize_master_wip(df):
     if "INT Proyek" in d.columns:
         d["INT Proyek"] = np.where(d["INT Proyek"].eq(""), "UMUM", d["INT Proyek"])
     return d.reset_index(drop=True)
+
+normalize_master_wip = normalize_master_1
 
 def infer_satuan_solar(unit_no, raw_sat=""):
     s = str(raw_sat or "").strip().lower()
@@ -688,11 +688,11 @@ def load_from_ref_sheet(sheet_name, norm_fn):
             pass
     return norm_fn(pd.DataFrame())
 
-def build_default_stok_awal_from_m1(df_m1):
-    if df_m1 is None or df_m1.empty:
+def build_default_stok_awal_from_m1(df_m1_src):
+    if df_m1_src is None or df_m1_src.empty:
         return normalize_stok_awal(pd.DataFrame())
     rows = []
-    for _, r in df_m1.iterrows():
+    for _, r in df_m1_src.iterrows():
         so_v = clean_code_scalar(r.get("Kode Sales Order", ""))
         mat_v = clean_code_scalar(r.get("Kode Material", ""))
         rows.append({
@@ -750,7 +750,7 @@ def init_dataset(st_key, ws_name, fpath, ref_sheet, norm_fn):
                 save_to_gsheet(df_loaded, ws_name, fpath)
         st.session_state[st_key] = df_loaded
 
-init_dataset("df_m1", WS_MASTER_WIP, FILE_MASTER_WIP, "Master Data 1", normalize_master_wip)
+init_dataset("df_m1", WS_MASTER_WIP, FILE_MASTER_WIP, "Master Data 1", normalize_master_1)
 init_dataset("df_m2", WS_MASTER_BB_SOLAR, FILE_MASTER_BB_SOLAR, "Master Data 2", normalize_master_bb_solar)
 init_dataset("df_sa", WS_STOK_AWAL, FILE_STOK_AWAL, "Stok Awal", normalize_stok_awal)
 if st.session_state.df_sa.empty and not st.session_state.df_m1.empty:
@@ -777,7 +777,7 @@ for fid_k in ["fid_m1", "fid_m2", "fid_sa", "fid_pr", "fid_pg", "fid_gi", "fid_s
 # ==========================================
 st.sidebar.title("Kontrol Operasional BP")
 if has_gsheets_config():
-    st.sidebar.success("☁️ Terhubung ke Google Sheets WIP")
+    st.sidebar.success("☁️ Terhubung ke Google Sheets")
 else:
     st.sidebar.info("💾 Mode Cache Lokal (.pkl)")
 
@@ -862,13 +862,13 @@ if ENABLE_PASSWORD:
 # ==========================================
 # 5. NORMALISASI AKTIF & TRIGGER INTEGRASI
 # ==========================================
-df_m1 = normalize_master_1(st.session_state.df_m1)
-df_m2 = normalize_master_bb_solar(st.session_state.df_m2)
-df_sa = normalize_stok_awal(st.session_state.df_sa)
-df_pr = normalize_prod(st.session_state.df_pr)
-df_pg = normalize_pgi(st.session_state.df_pg)
-df_gi = normalize_gi_bb(st.session_state.df_gi)
-df_sl = normalize_data_solar(st.session_state.df_sl)
+df_m1 = normalize_master_1(st.session_state.get("df_m1", pd.DataFrame()))
+df_m2 = normalize_master_bb_solar(st.session_state.get("df_m2", pd.DataFrame()))
+df_sa = normalize_stok_awal(st.session_state.get("df_sa", pd.DataFrame()))
+df_pr = normalize_prod(st.session_state.get("df_pr", pd.DataFrame()))
+df_pg = normalize_pgi(st.session_state.get("df_pg", pd.DataFrame()))
+df_gi = normalize_gi_bb(st.session_state.get("df_gi", pd.DataFrame()))
+df_sl = normalize_data_solar(st.session_state.get("df_sl", pd.DataFrame()))
 
 if not df_m1.empty:
     df_m1["Key_SO_MAT"] = df_m1["Kode Sales Order"] + "_" + df_m1["Kode Material"]
@@ -917,7 +917,7 @@ else:
     df_pr_enr = pd.DataFrame()
     df_pr_matched = pd.DataFrame()
 
-if not df_m1.empty:
+if not df_m1.empty and "Semen Tipe 1 (Kg)" in df_m1.columns:
     m_comp_valid = df_m1.dropna(subset=["Semen Tipe 1 (Kg)"], how="all").drop_duplicates(subset=["Kode Material"], keep="first")
     master_bb_lookup = m_comp_valid.set_index("Kode Material") if not m_comp_valid.empty else pd.DataFrame()
     mat_to_proj_bb = (
@@ -1007,7 +1007,7 @@ def compute_eval_bb(p_sub_df):
 
 def compute_gi_realisasi_by_desc(gi_all_df, d_start, d_end):
     out_map = {bb_name: (0.0, 0.0) for _, bb_name, _, _, _ in BB_SPECS}
-    if gi_all_df is None or gi_all_df.empty:
+    if gi_all_df is None or gi_all_df.empty or "Material description" not in gi_all_df.columns:
         return out_map
 
     g = gi_all_df.copy()
@@ -1058,8 +1058,8 @@ def compute_wip_df(d_start_val, d_end_val, stok_awal_map_in):
     out["Penjualan (m³)"] = out["Key_SO_MAT"].map(gmap).fillna(0.0)
     out["Saldo WIP (m³)"] = out["Stok Awal (m³)"] + out["Produksi (m³)"] + out["Penjualan (m³)"]
 
-    pu_s = parse_num_id(out["Harga Satuan (Rp)"]).fillna(0.0)
-    cogm_s = parse_num_id(out["Harga Satuan COGM (Rp)"]).fillna(0.0)
+    pu_s = parse_num_id(out["Harga Satuan (Rp)"]).fillna(0.0) if "Harga Satuan (Rp)" in out.columns else 0.0
+    cogm_s = parse_num_id(out["Harga Satuan COGM (Rp)"]).fillna(0.0) if "Harga Satuan COGM (Rp)" in out.columns else 0.0
 
     out["Prod Rp PU"] = out["Produksi (m³)"] * pu_s
     out["Prod Rp COGM"] = out["Produksi (m³)"] * cogm_s
@@ -1352,7 +1352,493 @@ def build_wip_table(df_full_grp, df_disp_grp, cols_to_show):
 # 6. HEADER & TRIGGER INPUT HARIAN TERPADU
 # ==========================================
 st.markdown("## 🏗️ Operasional Terpadu BP — SNK, Saldo WIP & Evaluasi PPIC")
+today_date = date.today()
 st.caption(f"Acuan Hari Ini: **{today_date.strftime('%d %B %Y')}**")
+
+df_m1 = normalize_master_1(st.session_state.get("df_m1", pd.DataFrame()))
+df_m2 = normalize_master_bb_solar(st.session_state.get("df_m2", pd.DataFrame()))
+df_sa = normalize_stok_awal(st.session_state.get("df_sa", pd.DataFrame()))
+df_pr = normalize_prod(st.session_state.get("df_pr", pd.DataFrame()))
+df_pg = normalize_pgi(st.session_state.get("df_pg", pd.DataFrame()))
+df_gi = normalize_gi_bb(st.session_state.get("df_gi", pd.DataFrame()))
+df_sl = normalize_data_solar(st.session_state.get("df_sl", pd.DataFrame()))
+
+if not df_m1.empty:
+    df_m1["Key_SO_MAT"] = df_m1["Kode Sales Order"] + "_" + df_m1["Kode Material"]
+    df_m1["Nilai Kontrak (Rp)"] = parse_num_id(df_m1["Vol. Kontrak (m3)"]).fillna(0.0) * parse_num_id(df_m1["Harga Satuan (Rp)"]).fillna(0.0)
+    df_m1["Tgl. Mulai"] = date(2026, 1, 1)
+    df_m1["Tgl. Selesai"] = date(2027, 12, 31)
+    df_m1["TOP (hari)"] = 30
+
+snk_projects = list(dict.fromkeys(
+    str(p).strip()
+    for p in df_m1.get("INT Proyek", pd.Series(dtype=str)).dropna().tolist()
+    if str(p).strip() and str(p).strip().lower() != "nan"
+)) if not df_m1.empty else []
+all_projects = list(dict.fromkeys(
+    snk_projects + (["UMUM"] if not df_pr.empty else [])
+))
+
+map_key_to_idx = {r["Key_SO_MAT"]: idx for idx, r in df_m1.iterrows() if r["Key_SO_MAT"] != "_"} if not df_m1.empty else {}
+price_map_so_mat = {r["Key_SO_MAT"]: float(r.get("Harga Satuan (Rp)", 0.0) or 0.0) for _, r in df_m1.iterrows()} if not df_m1.empty else {}
+proj_map_so_mat = {r["Key_SO_MAT"]: str(r.get("INT Proyek", "UMUM")) for _, r in df_m1.iterrows()} if not df_m1.empty else {}
+namaproj_map_so_mat = {r["Key_SO_MAT"]: str(r.get("Nama Proyek", "")) for _, r in df_m1.iterrows()} if not df_m1.empty else {}
+cust_map_so_mat = {r["Key_SO_MAT"]: str(r.get("Nama Customer", "")) for _, r in df_m1.iterrows()} if not df_m1.empty else {}
+mutu_map_so_mat = {r["Key_SO_MAT"]: str(r.get("Mutu Produk", "")) for _, r in df_m1.iterrows()} if not df_m1.empty else {}
+
+if not df_pr.empty:
+    df_pr_enr = df_pr.copy()
+    df_pr_enr["Key_SO_MAT"] = df_pr_enr["Sales Order"] + "_" + df_pr_enr["Material"]
+    df_pr_enr["Matched_SNK"] = df_pr_enr["Key_SO_MAT"].isin(set(map_key_to_idx.keys()))
+    df_pr_enr["INT_Proyek_M"] = df_pr_enr["Key_SO_MAT"].map(proj_map_so_mat).fillna("UMUM")
+    df_pr_enr["Nama_Proyek_M"] = np.where(
+        df_pr_enr["Nama Proyek"].ne(""),
+        df_pr_enr["Nama Proyek"],
+        df_pr_enr["Key_SO_MAT"].map(namaproj_map_so_mat).fillna("")
+    )
+    df_pr_enr["Customer_M"] = df_pr_enr["Key_SO_MAT"].map(cust_map_so_mat).fillna("")
+    df_pr_enr["Mutu_M"] = np.where(
+        df_pr_enr["Material description"].ne(""),
+        df_pr_enr["Material description"],
+        df_pr_enr["Key_SO_MAT"].map(mutu_map_so_mat).fillna("")
+    )
+    df_pr_enr["Harga_Satuan"] = df_pr_enr["Key_SO_MAT"].map(price_map_so_mat).fillna(0.0)
+    df_pr_enr["Nilai_Rp"] = df_pr_enr["Confirmed Yield Quantity (GMEIN)"] * df_pr_enr["Harga_Satuan"]
+    df_pr_matched = df_pr_enr[df_pr_enr["Matched_SNK"]].copy()
+else:
+    df_pr_enr = pd.DataFrame()
+    df_pr_matched = pd.DataFrame()
+
+if not df_m1.empty and "Semen Tipe 1 (Kg)" in df_m1.columns:
+    m_comp_valid = df_m1.dropna(subset=["Semen Tipe 1 (Kg)"], how="all").drop_duplicates(subset=["Kode Material"], keep="first")
+    master_bb_lookup = m_comp_valid.set_index("Kode Material") if not m_comp_valid.empty else pd.DataFrame()
+    mat_to_proj_bb = (
+        df_m1.groupby("Kode Material")["INT Proyek"]
+        .agg(lambda s: next((x for x in s if x and x.lower() != "nan"), "UMUM"))
+        .to_dict()
+    )
+    mat_to_mutu_bb = (
+        df_m1.groupby("Kode Material")["Mutu Produk"]
+        .agg(lambda s: next((x for x in s if x and x.lower() != "nan"), ""))
+        .to_dict()
+    )
+else:
+    master_bb_lookup = pd.DataFrame()
+    mat_to_proj_bb = {}
+    mat_to_mutu_bb = {}
+
+def compute_eval_bb(p_sub_df):
+    if p_sub_df.empty:
+        return pd.DataFrame()
+
+    prod_agg = p_sub_df.groupby(["INT_Proyek_BB", "Kode_Mat_BB", "Mutu_BB"], as_index=False).agg(
+        Vol_Produksi_m3=("Confirmed Yield Quantity (GMEIN)", "sum"),
+        Jml_Baris_Prod=("Confirmed Yield Quantity (GMEIN)", "count")
+    )
+
+    rows_out = []
+    for _, pr in prod_agg.iterrows():
+        k_mat = pr["Kode_Mat_BB"]
+        proj = pr["INT_Proyek_BB"]
+        mutu = pr["Mutu_BB"]
+        vol_m3 = float(pr["Vol_Produksi_m3"])
+
+        has_master = (not master_bb_lookup.empty) and (k_mat in master_bb_lookup.index)
+        m_row = master_bb_lookup.loc[k_mat] if has_master else None
+
+        for bb_code, bb_name, bb_unit, comp_col, price_col in BB_SPECS:
+            raw_c = m_row[comp_col] if (has_master and comp_col in m_row) else np.nan
+            raw_p = m_row[price_col] if (has_master and price_col in m_row) else np.nan
+            comp_val = float(parse_num_id(pd.Series([raw_c])).iloc[0]) if pd.notna(raw_c) else np.nan
+            harsat_renc = float(parse_num_id(pd.Series([raw_p])).iloc[0]) if pd.notna(raw_p) else np.nan
+
+            renc_qty = (vol_m3 * comp_val) if pd.notna(comp_val) else np.nan
+            renc_rp = (renc_qty * harsat_renc) if (pd.notna(renc_qty) and pd.notna(harsat_renc)) else np.nan
+
+            real_qty = 0.0
+            real_rp = 0.0
+            harsat_real = (real_rp / real_qty) if real_qty != 0 else 0.0
+            selisih_qty = (real_qty - renc_qty) if pd.notna(renc_qty) else np.nan
+            var_qty_pct = ((selisih_qty / renc_qty) * 100.0) if (pd.notna(renc_qty) and renc_qty != 0) else np.nan
+            selisih_rp = (real_rp - renc_rp) if pd.notna(renc_rp) else np.nan
+            eff_thdp_qty = (selisih_qty * harsat_renc) if (pd.notna(selisih_qty) and pd.notna(harsat_renc)) else np.nan
+            eff_thdp_rp = ((harsat_real - harsat_renc) * real_qty) if pd.notna(harsat_renc) else np.nan
+
+            if not has_master or pd.isna(comp_val):
+                status_bb = "⚪ Belum Ada Master BB"
+            elif pd.notna(var_qty_pct) and abs(var_qty_pct) > 10:
+                status_bb = "🔴 Deviasi > 10%"
+            elif pd.notna(var_qty_pct) and abs(var_qty_pct) > 3:
+                status_bb = "🟡 Perhatian (3–10%)"
+            else:
+                status_bb = "🟢 Wajar (≤ 3%)"
+
+            rows_out.append({
+                "INT Proyek": proj,
+                "Kode Material": k_mat,
+                "Mutu Produk": mutu,
+                "Vol. Prod (m³)": vol_m3,
+                "Bahan Baku": bb_name,
+                "Satuan": bb_unit,
+                "Komp. / m³": comp_val,
+                "Harsat Rencana Rp": harsat_renc,
+                "Harsat Realisasi Rp": harsat_real,
+                "Rencana Qty": renc_qty,
+                "Realisasi Qty": real_qty,
+                "Selisih Qty": selisih_qty,
+                "Varians (%)": var_qty_pct,
+                "Rencana Rp": renc_rp,
+                "Realisasi Rp": real_rp,
+                "Selisih Rp": selisih_rp,
+                "Eff/ineff thdp Qty": eff_thdp_qty,
+                "Eff/ineff thdp Rp": eff_thdp_rp,
+                "Status": status_bb,
+            })
+
+    return pd.DataFrame(rows_out)
+
+def compute_gi_realisasi_by_desc(gi_all_df, d_start, d_end):
+    out_map = {bb_name: (0.0, 0.0) for _, bb_name, _, _, _ in BB_SPECS}
+    if gi_all_df is None or gi_all_df.empty or "Material description" not in gi_all_df.columns:
+        return out_map
+
+    g = gi_all_df.copy()
+    g["BB_Trigger"] = g["Material description"].apply(map_desc_to_bb)
+    g = g[g["BB_Trigger"] != ""].copy()
+    if g.empty:
+        return out_map
+
+    if "Requirement date" in g.columns:
+        g = g[
+            (g["Requirement date"].notna()) &
+            (g["Requirement date"] >= d_start) &
+            (g["Requirement date"] <= d_end)
+        ].copy()
+
+    if g.empty:
+        return out_map
+
+    grp = g.groupby("BB_Trigger", as_index=False).agg(
+        Real_Qty=("Quantity withdrawn (EINHEIT)", "sum"),
+        Real_Rp=("Value Withdrawn (WAERS)", "sum"),
+    )
+    for _, r in grp.iterrows():
+        out_map[r["BB_Trigger"]] = (float(r["Real_Qty"]), float(r["Real_Rp"]))
+    return out_map
+
+def compute_wip_df(d_start_val, d_end_val, stok_awal_map_in):
+    if not df_pr.empty:
+        p_s = df_pr[(df_pr["Confirmed finish date"] >= d_start_val) & (df_pr["Confirmed finish date"] <= d_end_val)].copy()
+        p_s["Key_SO_MAT"] = p_s["Sales Order"] + "_" + p_s["Material"]
+        pmap = p_s.groupby("Key_SO_MAT")["Confirmed Yield Quantity (GMEIN)"].sum()
+    else:
+        pmap = pd.Series(dtype=float)
+
+    if not df_pg.empty:
+        g_s = df_pg[(df_pg["Posting Date"] >= d_start_val) & (df_pg["Posting Date"] <= d_end_val)].copy()
+        g_s["Key_SO_MAT"] = g_s["Sales Order"] + "_" + g_s["Material"]
+        gmap = g_s.groupby("Key_SO_MAT")["Qty in unit of entry"].sum()
+    else:
+        gmap = pd.Series(dtype=float)
+
+    out = df_m1.copy() if not df_m1.empty else pd.DataFrame()
+    if out.empty:
+        return out
+
+    out["Stok Awal (m³)"] = out["Key_SO_MAT"].map(stok_awal_map_in).fillna(0.0)
+    out["Produksi (m³)"] = out["Key_SO_MAT"].map(pmap).fillna(0.0)
+    out["Penjualan (m³)"] = out["Key_SO_MAT"].map(gmap).fillna(0.0)
+    out["Saldo WIP (m³)"] = out["Stok Awal (m³)"] + out["Produksi (m³)"] + out["Penjualan (m³)"]
+
+    pu_s = parse_num_id(out["Harga Satuan (Rp)"]).fillna(0.0) if "Harga Satuan (Rp)" in out.columns else 0.0
+    cogm_s = parse_num_id(out["Harga Satuan COGM (Rp)"]).fillna(0.0) if "Harga Satuan COGM (Rp)" in out.columns else 0.0
+
+    out["Prod Rp PU"] = out["Produksi (m³)"] * pu_s
+    out["Prod Rp COGM"] = out["Produksi (m³)"] * cogm_s
+    out["Penjualan Rp PU"] = out["Penjualan (m³)"] * pu_s
+    out["Penjualan Rp COGM"] = out["Penjualan (m³)"] * cogm_s
+    out["Saldo WIP Rp PU"] = out["Saldo WIP (m³)"] * pu_s
+    out["Saldo WIP Rp COGM"] = out["Saldo WIP (m³)"] * cogm_s
+    return out
+
+def status_snk_gabungan(row):
+    over_vol = row["SNK Volume (m3)"] < 0
+    sisa = row["Sisa_Hari"]
+    over_wkt = sisa < 0
+    if over_vol and over_wkt:
+        return "🔴 OVER VOL & WAKTU"
+    if over_vol:
+        return "🔴 OVER VOLUME"
+    if over_wkt:
+        return "🔴 OVER WAKTU"
+    if sisa <= 30:
+        return "🟡 KRITIS (≤30 HARI)"
+    if sisa <= 60:
+        return "🟠 PERHATIAN (≤60 HARI)"
+    return "🟢 AMAN"
+
+def build_snk_table_with_totals(df_full_totals, df_rows_display=None):
+    if df_rows_display is None:
+        df_rows_display = df_full_totals
+
+    rows_out, row_types = [], []
+    for int_proj, _ in df_full_totals.groupby("INT Proyek", sort=False):
+        grp_disp = df_rows_display[df_rows_display["INT Proyek"] == int_proj]
+        for _, r in grp_disp.iterrows():
+            rows_out.append({
+                "INT Proyek": str(r.get("INT Proyek", "")),
+                "Nama Customer": str(r.get("Nama Customer", "")),
+                "Nama Proyek": str(r.get("Nama Proyek", "")),
+                "Kode Sales Order": str(r.get("Kode Sales Order", "")),
+                "Kode Material": str(r.get("Kode Material", "")),
+                "Mutu Produk": str(r.get("Mutu Produk", "")),
+                "Harga Satuan (Rp)": format_rupiah(r["Harga Satuan (Rp)"]),
+                "Nilai Kontrak (Rp)": format_rupiah(r["Nilai Kontrak (Rp)"]),
+                "Vol. Kontrak (m³)": fmt_num_1(r["Vol. Kontrak (m3)"]),
+                "Realisasi (m³)": fmt_num_1(r["Realisasi s.d Cut-Off (m3)"]),
+                "SNK (m³)": fmt_num_1(r["SNK Volume (m3)"]),
+                "SNK (Rp)": format_rupiah(r["SNK Nilai (Rp)"]),
+                "Progress": f"{r['Progress (%)']:.1f}%",
+                "Tgl. Selesai": pd.to_datetime(r["Tgl. Selesai"]).strftime("%d/%m/%Y"),
+                "Sisa Waktu": f"{int(r['Sisa_Hari'])} Hari" if r["Sisa_Hari"] >= 0 else f"Lewat {abs(int(r['Sisa_Hari']))} Hari",
+                "Status": r["Status"],
+            })
+            row_types.append("data")
+
+        sub_vol_k = grp_disp["Vol. Kontrak (m3)"].sum()
+        sub_rp_k = grp_disp["Nilai Kontrak (Rp)"].sum()
+        sub_vol_r = grp_disp["Realisasi s.d Cut-Off (m3)"].sum()
+        sub_vol_snk = grp_disp["SNK Volume (m3)"].sum()
+        sub_rp_snk = grp_disp["SNK Nilai (Rp)"].sum()
+        sub_prog = (sub_vol_r / sub_vol_k * 100) if sub_vol_k > 0 else 0.0
+
+        rows_out.append({
+            "INT Proyek": f"SUBTOTAL {int_proj}",
+            "Nama Customer": "",
+            "Nama Proyek": "",
+            "Kode Sales Order": "",
+            "Kode Material": "",
+            "Mutu Produk": f"{len(grp_disp)} Item",
+            "Harga Satuan (Rp)": "",
+            "Nilai Kontrak (Rp)": format_rupiah(sub_rp_k),
+            "Vol. Kontrak (m³)": fmt_num_1(sub_vol_k),
+            "Realisasi (m³)": fmt_num_1(sub_vol_r),
+            "SNK (m³)": fmt_num_1(sub_vol_snk),
+            "SNK (Rp)": format_rupiah(sub_rp_snk),
+            "Progress": f"{sub_prog:.1f}%",
+            "Tgl. Selesai": "",
+            "Sisa Waktu": "",
+            "Status": "",
+        })
+        row_types.append("subtotal")
+
+    gt_vol_k = df_rows_display["Vol. Kontrak (m3)"].sum()
+    gt_rp_k = df_rows_display["Nilai Kontrak (Rp)"].sum()
+    gt_vol_r = df_rows_display["Realisasi s.d Cut-Off (m3)"].sum()
+    gt_vol_snk = df_rows_display["SNK Volume (m3)"].sum()
+    gt_rp_snk = df_rows_display["SNK Nilai (Rp)"].sum()
+    gt_prog = (gt_vol_r / gt_vol_k * 100) if gt_vol_k > 0 else 0.0
+
+    rows_out.append({
+        "INT Proyek": "GRAND TOTAL",
+        "Nama Customer": "",
+        "Nama Proyek": "",
+        "Kode Sales Order": "",
+        "Kode Material": "",
+        "Mutu Produk": f"{len(df_rows_display)} Item",
+        "Harga Satuan (Rp)": "",
+        "Nilai Kontrak (Rp)": format_rupiah(gt_rp_k),
+        "Vol. Kontrak (m³)": fmt_num_1(gt_vol_k),
+        "Realisasi (m³)": fmt_num_1(gt_vol_r),
+        "SNK (m³)": fmt_num_1(gt_vol_snk),
+        "SNK (Rp)": format_rupiah(gt_rp_snk),
+        "Progress": f"{gt_prog:.1f}%",
+        "Tgl. Selesai": "",
+        "Sisa Waktu": "",
+        "Status": "",
+    })
+    row_types.append("grandtotal")
+
+    return pd.DataFrame(rows_out), row_types
+
+def build_prod_report_with_totals(df_p_src):
+    grp_cols = ["INT_Proyek_M", "Customer_M", "Nama_Proyek_M", "Sales Order", "Material", "Mutu_M", "Harga_Satuan"]
+    agg = (
+        df_p_src.groupby(grp_cols, as_index=False)
+        .agg(
+            Vol_m3=("Confirmed Yield Quantity (GMEIN)", "sum"),
+            Nilai_Rp=("Nilai_Rp", "sum"),
+            Jml_Trx=("Confirmed Yield Quantity (GMEIN)", "count")
+        )
+    )
+    total_vol_all = agg["Vol_m3"].sum()
+    agg["Kontribusi"] = np.where(total_vol_all > 0, (agg["Vol_m3"] / total_vol_all) * 100, 0.0)
+
+    rows_out, row_types = [], []
+    for int_proj, grp in agg.groupby("INT_Proyek_M", sort=False):
+        for _, r in grp.iterrows():
+            rows_out.append({
+                "INT Proyek": str(r["INT_Proyek_M"]),
+                "Nama Customer": str(r["Customer_M"]),
+                "Nama Proyek": str(r["Nama_Proyek_M"]),
+                "Kode Sales Order": str(r["Sales Order"]),
+                "Kode Material": str(r["Material"]),
+                "Mutu Produk": str(r["Mutu_M"]),
+                "Harga Satuan (Rp)": format_rupiah(r["Harga_Satuan"]),
+                "Volume (m³)": fmt_num_1(r["Vol_m3"]),
+                "Nilai Produksi (Rp)": format_rupiah(r["Nilai_Rp"]),
+                "Jumlah Transaksi": int(r["Jml_Trx"]),
+                "Kontribusi (%)": f"{r['Kontribusi']:.1f}%",
+            })
+            row_types.append("data")
+
+        sub_vol = grp["Vol_m3"].sum()
+        sub_rp = grp["Nilai_Rp"].sum()
+        sub_trx = int(grp["Jml_Trx"].sum())
+        sub_kon = (sub_vol / total_vol_all * 100) if total_vol_all > 0 else 0.0
+
+        rows_out.append({
+            "INT Proyek": f"SUBTOTAL {int_proj}",
+            "Nama Customer": "",
+            "Nama Proyek": "",
+            "Kode Sales Order": "",
+            "Kode Material": "",
+            "Mutu Produk": f"{len(grp)} Mutu",
+            "Harga Satuan (Rp)": "",
+            "Volume (m³)": fmt_num_1(sub_vol),
+            "Nilai Produksi (Rp)": format_rupiah(sub_rp),
+            "Jumlah Transaksi": sub_trx,
+            "Kontribusi (%)": f"{sub_kon:.1f}%",
+        })
+        row_types.append("subtotal")
+
+    rows_out.append({
+        "INT Proyek": "GRAND TOTAL",
+        "Nama Customer": "",
+        "Nama Proyek": "",
+        "Kode Sales Order": "",
+        "Kode Material": "",
+        "Mutu Produk": f"{len(agg)} Item",
+        "Harga Satuan (Rp)": "",
+        "Volume (m³)": fmt_num_1(agg["Vol_m3"].sum()),
+        "Nilai Produksi (Rp)": format_rupiah(agg["Nilai_Rp"].sum()),
+        "Jumlah Transaksi": int(agg["Jml_Trx"].sum()),
+        "Kontribusi (%)": "100.0%",
+    })
+    row_types.append("grandtotal")
+
+    return pd.DataFrame(rows_out), row_types
+
+def build_monthly_summary(df_p_src):
+    dt_series = pd.to_datetime(df_p_src["Confirmed finish date"])
+    work = df_p_src.copy()
+    work["YM"] = dt_series.dt.to_period("M")
+    work["Bulan_Label"] = dt_series.dt.strftime("%b %Y")
+
+    agg_m = (
+        work.groupby(["YM", "Bulan_Label"], as_index=False)
+        .agg(
+            Vol_m3=("Confirmed Yield Quantity (GMEIN)", "sum"),
+            Nilai_Rp=("Nilai_Rp", "sum"),
+            Hari_Aktif=("Confirmed finish date", "nunique"),
+            Jml_Trx=("Confirmed Yield Quantity (GMEIN)", "count")
+        )
+        .sort_values("YM")
+        .reset_index(drop=True)
+    )
+    agg_m["Ritase"] = agg_m["Vol_m3"] / 6.0
+
+    rows_disp = []
+    for _, r in agg_m.iterrows():
+        rows_disp.append({
+            "Bulan": str(r["Bulan_Label"]),
+            "Produksi (m³)": fmt_num_1(r["Vol_m3"]),
+            "Nilai Produksi (Rp)": format_rupiah(r["Nilai_Rp"]),
+            "Hari Aktif Cor": f"{int(r['Hari_Aktif'])} Hari",
+            "Est. Ritase (6 m³)": f"{r['Ritase']:,.0f} Rit".replace(",", "."),
+            "Jumlah Transaksi": int(r["Jml_Trx"]),
+        })
+
+    tot_v = agg_m["Vol_m3"].sum()
+    tot_rp = agg_m["Nilai_Rp"].sum()
+    tot_hari = int(df_p_src["Confirmed finish date"].nunique())
+    tot_rit = tot_v / 6.0
+    tot_trx = int(agg_m["Jml_Trx"].sum())
+
+    rows_disp.append({
+        "Bulan": "TOTAL PERIODE",
+        "Produksi (m³)": fmt_num_1(tot_v),
+        "Nilai Produksi (Rp)": format_rupiah(tot_rp),
+        "Hari Aktif Cor": f"{tot_hari} Hari",
+        "Est. Ritase (6 m³)": f"{tot_rit:,.0f} Rit".replace(",", "."),
+        "Jumlah Transaksi": tot_trx,
+    })
+
+    return pd.DataFrame(rows_disp), agg_m
+
+def build_wip_table(df_full_grp, df_disp_grp, cols_to_show):
+    rows_t, rtypes_t = [], []
+    for proj, _ in df_full_grp.groupby("INT Proyek", sort=False):
+        grp = df_disp_grp[df_disp_grp["INT Proyek"] == proj]
+        for _, r in grp.iterrows():
+            rows_t.append({
+                "INT Proyek": str(r.get("INT Proyek", "")),
+                "Nama Proyek": str(r.get("Nama Proyek", "")),
+                "Kode Sales Order": str(r.get("Kode Sales Order", "")),
+                "Kode Material": str(r.get("Kode Material", "")),
+                "Mutu Produk": str(r.get("Mutu Produk", "")),
+                "Stok Awal (m³)": fmt_vol_1(r["Stok Awal (m³)"]),
+                "Produksi (m³)": fmt_vol_1(r["Produksi (m³)"]),
+                "Prod Rp PU": format_rupiah(r["Prod Rp PU"]),
+                "Prod Rp COGM": format_rupiah(r["Prod Rp COGM"]),
+                "Penjualan (m³)": fmt_vol_1(r["Penjualan (m³)"]),
+                "Penjualan Rp PU": format_rupiah(r["Penjualan Rp PU"]),
+                "Penjualan Rp COGM": format_rupiah(r["Penjualan Rp COGM"]),
+                "Saldo WIP (m³)": fmt_vol_1(r["Saldo WIP (m³)"]),
+                "Saldo WIP Rp PU": format_rupiah(r["Saldo WIP Rp PU"]),
+                "Saldo WIP Rp COGM": format_rupiah(r["Saldo WIP Rp COGM"]),
+            })
+            rtypes_t.append("data")
+
+        rows_t.append({
+            "INT Proyek": f"SUBTOTAL {proj}",
+            "Nama Proyek": "",
+            "Kode Sales Order": "",
+            "Kode Material": "",
+            "Mutu Produk": f"{len(grp)} Item",
+            "Stok Awal (m³)": fmt_vol_1(grp["Stok Awal (m³)"].sum()),
+            "Produksi (m³)": fmt_vol_1(grp["Produksi (m³)"].sum()),
+            "Prod Rp PU": format_rupiah(grp["Prod Rp PU"].sum()),
+            "Prod Rp COGM": format_rupiah(grp["Prod Rp COGM"].sum()),
+            "Penjualan (m³)": fmt_vol_1(grp["Penjualan (m³)"].sum()),
+            "Penjualan Rp PU": format_rupiah(grp["Penjualan Rp PU"].sum()),
+            "Penjualan Rp COGM": format_rupiah(grp["Penjualan Rp COGM"].sum()),
+            "Saldo WIP (m³)": fmt_vol_1(grp["Saldo WIP (m³)"].sum()),
+            "Saldo WIP Rp PU": format_rupiah(grp["Saldo WIP Rp PU"].sum()),
+            "Saldo WIP Rp COGM": format_rupiah(grp["Saldo WIP Rp COGM"].sum()),
+        })
+        rtypes_t.append("subtotal")
+
+    rows_t.append({
+        "INT Proyek": "GRAND TOTAL",
+        "Nama Proyek": "",
+        "Kode Sales Order": "",
+        "Kode Material": "",
+        "Mutu Produk": f"{len(df_disp_grp)} Item",
+        "Stok Awal (m³)": fmt_vol_1(df_disp_grp["Stok Awal (m³)"].sum()),
+        "Produksi (m³)": fmt_vol_1(df_disp_grp["Produksi (m³)"].sum()),
+        "Prod Rp PU": format_rupiah(df_disp_grp["Prod Rp PU"].sum()),
+        "Prod Rp COGM": format_rupiah(df_disp_grp["Prod Rp COGM"].sum()),
+        "Penjualan (m³)": fmt_vol_1(df_disp_grp["Penjualan (m³)"].sum()),
+        "Penjualan Rp PU": format_rupiah(df_disp_grp["Penjualan Rp PU"].sum()),
+        "Penjualan Rp COGM": format_rupiah(df_disp_grp["Penjualan Rp COGM"].sum()),
+        "Saldo WIP (m³)": fmt_vol_1(df_disp_grp["Saldo WIP (m³)"].sum()),
+        "Saldo WIP Rp PU": format_rupiah(df_disp_grp["Saldo WIP Rp PU"].sum()),
+        "Saldo WIP Rp COGM": format_rupiah(df_disp_grp["Saldo WIP Rp COGM"].sum()),
+    })
+    rtypes_t.append("grandtotal")
+
+    return pd.DataFrame(rows_t)[cols_to_show], rtypes_t
 
 item_options = {
     f"[{i + 1}] {r.get('INT Proyek', '')} | {r.get('Mutu Produk', '-')} (SO: {r.get('Kode Sales Order', '-')} | Mat: {r.get('Kode Material', '-')})": i
@@ -1385,7 +1871,7 @@ with st.expander("🚛 Trigger Input Produksi Harian (Otomatis Update SNK, Saldo
                     "Confirmed finish date": tgl_prod_h,
                     "Nama Proyek": str(ref_row.get("Nama Proyek", "")),
                 }]))
-                merged_pr = normalize_prod(pd.concat([st.session_state.df_pr, new_pr_row], ignore_index=True))
+                merged_pr = normalize_prod(pd.concat([st.session_state.get("df_pr", pd.DataFrame()), new_pr_row], ignore_index=True))
                 st.session_state.df_pr = merged_pr
                 save_to_gsheet(merged_pr, WS_PROD, FILE_PROD)
                 st.success("✓ Produksi harian tersimpan ke Google Sheets & memperbarui SNK, Saldo WIP, dan Rencana BB!")
@@ -1402,7 +1888,7 @@ with st.expander("➕ Input Tambahan: Addendum Kontrak, PGI & Pemakaian BB (GI)"
                 st.caption(f"Volume kontrak saat ini: **{format_volume(df_m1.at[idx_k, 'Vol. Kontrak (m3)'])}**")
                 t_vol = st.number_input("Tambahan Volume Kontrak (m³)", value=100.0, step=50.0)
                 if st.form_submit_button("💾 Simpan Addendum"):
-                    m1_w = normalize_master_wip(st.session_state.df_m1)
+                    m1_w = normalize_master_1(st.session_state.get("df_m1", pd.DataFrame()))
                     v_baru = float(parse_num_id(pd.Series([m1_w.at[idx_k, "Vol. Kontrak (m3)"]])).fillna(0.0).iloc[0]) + float(t_vol)
                     m1_w.at[idx_k, "Vol. Kontrak (m3)"] = v_baru
                     st.session_state.df_m1 = m1_w
@@ -1427,7 +1913,7 @@ with st.expander("➕ Input Tambahan: Addendum Kontrak, PGI & Pemakaian BB (GI)"
                         "Qty in unit of entry": float(vol_g),
                         "Sales Order": clean_code_scalar(ref_g.get("Kode Sales Order", "")),
                     }]))
-                    merged_g = normalize_pgi(pd.concat([st.session_state.df_pg, new_g], ignore_index=True))
+                    merged_g = normalize_pgi(pd.concat([st.session_state.get("df_pg", pd.DataFrame()), new_g], ignore_index=True))
                     st.session_state.df_pg = merged_g
                     save_to_gsheet(merged_g, WS_PGI, FILE_PGI)
                     st.success("✓ PGI tersimpan!")
@@ -1458,15 +1944,12 @@ with st.expander("➕ Input Tambahan: Addendum Kontrak, PGI & Pemakaian BB (GI)"
                     "Base Unit of Measure (=EINHEIT)": b_unit,
                     "Value Withdrawn (WAERS)": float(val_gi),
                 }]))
-                merged_gi = normalize_gi_bb(pd.concat([st.session_state.df_gi, new_gi], ignore_index=True))
+                merged_gi = normalize_gi_bb(pd.concat([st.session_state.get("df_gi", pd.DataFrame()), new_gi], ignore_index=True))
                 st.session_state.df_gi = merged_gi
                 save_to_gsheet(merged_gi, WS_GI, FILE_GI)
                 st.success("✓ Pemakaian BB tersimpan!")
                 st.rerun()
 
-# ==========================================
-# 7. STRUKTUR TAB TERPADU
-# ==========================================
 tab_snk, tab_prod_bln, tab_wip, tab_eva_bb, tab_eva_sl, tab_master = st.tabs([
     "📊 1. Sisa Nilai Kontrak (SNK)",
     "📅 2. Produksi Bulanan",
@@ -1479,9 +1962,6 @@ tab_snk, tab_prod_bln, tab_wip, tab_eva_bb, tab_eva_sl, tab_master = st.tabs([
 min_d_pr = df_pr["Confirmed finish date"].min() if not df_pr.empty else date(2026, 1, 10)
 max_d_pr = df_pr["Confirmed finish date"].max() if not df_pr.empty else date(2026, 12, 11)
 
-# ------------------------------------------
-# TAB 1: SISA NILAI KONTRAK (SNK)
-# ------------------------------------------
 with tab_snk:
     if df_m1.empty:
         st.info("Master WIP kosong.")
@@ -1572,9 +2052,6 @@ with tab_snk:
                 df_snk_show.to_excel(w, sheet_name="Rekap_SNK", index=False)
             st.download_button("📥 Unduh Rekap SNK (Excel)", data=buf_s.getvalue(), file_name=f"SNK_{snk_cutoff}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="dl_xlsx_snk")
 
-# ------------------------------------------
-# TAB 2: PRODUKSI BULANAN
-# ------------------------------------------
 with tab_prod_bln:
     st.subheader("📅 Produksi Bulanan")
     if df_pr_matched.empty:
@@ -1652,9 +2129,6 @@ with tab_prod_bln:
             df_t2_show = df_t2_tbl[vis_cols_t2].copy()
             st.dataframe(df_t2_show.style.apply(style_total_rows(rtypes_t2), axis=1), use_container_width=True, hide_index=True)
 
-# ------------------------------------------
-# TAB 3: SALDO WIP (PERIODE + BULANAN SEP S.D DES)
-# ------------------------------------------
 with tab_wip:
     st.subheader("📦 Saldo WIP (Stok Awal + Produksi + Penjualan PGI)")
     if df_m1.empty:
@@ -1782,9 +2256,6 @@ with tab_wip:
         df_mwip_tbl, rtypes_mwip = build_wip_table(df_cur_mwip_proj, df_cur_mwip_disp, vis_cols_wip)
         st.dataframe(df_mwip_tbl.style.apply(style_total_rows(rtypes_mwip), axis=1), use_container_width=True, hide_index=True)
 
-# ------------------------------------------
-# TAB 4: EVA. RA VS RI BB
-# ------------------------------------------
 with tab_eva_bb:
     st.subheader("🧪 Eva. Ra vs Ri BB")
     if df_m1.empty or df_pr.empty:
@@ -1974,13 +2445,10 @@ with tab_eva_bb:
 
         st.dataframe(df_mat_s.style.apply(style_mat_cells, axis=None), use_container_width=True, hide_index=True)
 
-# ------------------------------------------
-# TAB 5: EVA. RA VS RI SOLAR
-# ------------------------------------------
 with tab_eva_sl:
     st.subheader("⛽ Eva. Ra vs Ri Solar")
     with st.expander("💰 Pengaturan Harsat Solar per Bulan (Editable)", expanded=False):
-        df_hs_cur = sync_harsat_solar_bulanan(df_sl, st.session_state.df_harsat_solar)
+        df_hs_cur = sync_harsat_solar_bulanan(df_sl, st.session_state.get("df_harsat_solar", pd.DataFrame()))
         ed_hs = st.data_editor(
             df_hs_cur,
             column_config={
@@ -2133,16 +2601,13 @@ with tab_eva_sl:
 
         st.dataframe(df_sol_s.style.apply(style_sol_cells, axis=None), use_container_width=True, hide_index=True)
 
-# ------------------------------------------
-# TAB 6: EDIT MASTER & DATA SUMBER
-# ------------------------------------------
 with tab_master:
-    st.subheader("📁 Edit Master & Data Sumber (Sinkron ke Google Sheets WIP)")
+    st.subheader("📁 Edit Master & Data Sumber (Sinkron ke Google Sheets)")
 
     with st.expander("1. Master WIP (Kontrak, WIP & Komposisi BB)", expanded=False):
         ed_m1 = st.data_editor(df_m1, num_rows="dynamic", use_container_width=True, key="ed_t6_m1_web")
         if st.button("💾 Simpan Master WIP"):
-            c_m1 = normalize_master_wip(ed_m1)
+            c_m1 = normalize_master_1(ed_m1)
             st.session_state.df_m1 = c_m1
             save_to_gsheet(c_m1, WS_MASTER_WIP, FILE_MASTER_WIP)
             st.success("✓ Master WIP tersimpan ke Google Sheets!")
@@ -2194,7 +2659,7 @@ with tab_master:
             c_sl = normalize_data_solar(ed_sl)
             st.session_state.df_sl = c_sl
             save_to_gsheet(c_sl, WS_SOLAR, FILE_SOLAR)
-            st.session_state.df_harsat_solar = sync_harsat_solar_bulanan(c_sl, st.session_state.df_harsat_solar)
+            st.session_state.df_harsat_solar = sync_harsat_solar_bulanan(c_sl, st.session_state.get("df_harsat_solar", pd.DataFrame()))
             save_to_gsheet(st.session_state.df_harsat_solar, WS_HARSAT_SOLAR, FILE_HARSAT_SOLAR)
             st.success("✓ Data Solar tersimpan ke Google Sheets!")
             st.rerun()
