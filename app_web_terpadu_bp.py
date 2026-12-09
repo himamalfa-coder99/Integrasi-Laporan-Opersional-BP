@@ -99,6 +99,7 @@ BB_SPECS = [
     ("3000000", "Split 1/2", "M3", "Split 1/2 (M3)", "Harsat Split 1/2"),
     ("1500010", "Admixture Tipe D", "L", "Admixture Tipe D (L)", "Harsat Admixture Tipe D"),
     ("1500009", "Admixture Tipe C", "L", "Admixture Tipe C (L)", "Harsat Admixture Tipe C"),
+    ("1500011", "Admixture Tipe F", "L", "Admixture Tipe F (L)", "Harsat Admixture Tipe F"),
     ("1500018", "Air", "L", "Air (L)", "Harsat Air"),
 ]
 
@@ -282,6 +283,8 @@ def map_desc_to_bb(desc_val):
         return "Admixture Tipe D"
     if "tipe c" in s or "type c" in s or "accelerator" in s:
         return "Admixture Tipe C"
+    if "tipe f" in s or "type f" in s or "superplasticizer" in s:
+        return "Admixture Tipe F"
     if "admixture" in s:
         return "Admixture Tipe D"
     if "air" in s or "water" in s:
@@ -990,27 +993,19 @@ else:
     mat_to_mutu_bb = {}
 
 def map_gi_order_to_prod(p_sub_df, gi_all_df, d_start, d_end):
-    """
-    Mengaitkan kode Order antara Data Produksi dan Data Pemakaian BB (GI).
-    Mengembalikan:
-      - real_map_by_item: dict[(INT_Proyek, Kode_Material, Mutu_Produk, BB_Name)] -> (qty, rp)
-      - real_map_by_bb: dict[BB_Name] -> (qty, rp)
-      - linked_orders_count: int
-    """
     by_item = {}
     by_bb = {bb_name: [0.0, 0.0] for _, bb_name, _, _, _ in BB_SPECS}
-
-    if gi_all_df is None or gi_all_df.empty or "Order" not in gi_all_df.columns:
+    if gi_all_df is None or gi_all_df.empty:
         return by_item, {k: tuple(v) for k, v in by_bb.items()}, 0
 
     g = gi_all_df.copy()
-    g["Order_C"] = clean_code(g["Order"])
+    g["Order_C"] = clean_code(g["Order"]) if "Order" in g.columns else ""
     g["BB_Name"] = g["Material description"].apply(map_desc_to_bb) if "Material description" in g.columns else ""
     if g["BB_Name"].eq("").all() and "Material" in g.columns:
         code_to_bb = {b_code: b_name for b_code, b_name, _, _, _ in BB_SPECS}
         g["BB_Name"] = clean_code(g["Material"]).map(code_to_bb).fillna("")
 
-    g = g[g["Order_C"].ne("") & g["BB_Name"].ne("")].copy()
+    g = g[g["BB_Name"].ne("")].copy()
     if "Requirement date" in g.columns:
         g = g[
             (g["Requirement date"].notna()) &
@@ -1021,7 +1016,15 @@ def map_gi_order_to_prod(p_sub_df, gi_all_df, d_start, d_end):
     if g.empty:
         return by_item, {k: tuple(v) for k, v in by_bb.items()}, 0
 
-    # Peta langsung Order dari Data Produksi bila kolom Order terisi
+    grp_bb = g.groupby("BB_Name", as_index=False).agg(
+        Real_Q=("Quantity withdrawn (EINHEIT)", "sum"),
+        Real_Rp=("Value Withdrawn (WAERS)", "sum"),
+    )
+    for _, gr in grp_bb.iterrows():
+        if gr["BB_Name"] in by_bb:
+            by_bb[gr["BB_Name"]][0] = float(gr["Real_Q"])
+            by_bb[gr["BB_Name"]][1] = float(gr["Real_Rp"])
+
     ord_to_item = {}
     if p_sub_df is not None and not p_sub_df.empty and "Order" in p_sub_df.columns:
         p_o = p_sub_df.copy()
@@ -1034,58 +1037,25 @@ def map_gi_order_to_prod(p_sub_df, gi_all_df, d_start, d_end):
                 str(pr_r.get("Mutu_BB", "")),
             )
 
-    # Fallback pemetaan Operation description -> INT Proyek bila Order belum ada di Data Produksi
-    if not ord_to_item and "Operation description" in g.columns:
-        def _infer_proj_from_op(op_txt):
-            s = str(op_txt or "").upper()
-            if "DPD" in s:
-                return "DPD"
-            if "DPR II" in s or "DPR 2" in s:
-                return "DPR 2"
-            if "DPR I" in s or "DPR 1" in s:
-                return "DPR 1"
-            if "MK" in s or "MAHKAMAH" in s:
-                return "MK"
-            if "YUDIKATIF" in s:
-                return "YDKTF"
-            return "UMUM"
-
-        op_proj_series = g["Operation description"].apply(_infer_proj_from_op)
-        proj_default_mat = {}
-        if p_sub_df is not None and not p_sub_df.empty:
-            for pj_v, grp_p in p_sub_df.groupby("INT_Proyek_BB"):
-                proj_default_mat[pj_v] = (
-                    str(grp_p["Kode_Mat_BB"].iloc[0]),
-                    str(grp_p["Mutu_BB"].iloc[0]),
+    if ord_to_item:
+        g_m = g[g["Order_C"].isin(set(ord_to_item.keys()))].copy()
+        if not g_m.empty:
+            g_m["Mapped_T"] = g_m["Order_C"].map(ord_to_item)
+            g_m["INT_Proyek_L"] = g_m["Mapped_T"].apply(lambda t: t[0])
+            g_m["Kode_Mat_L"] = g_m["Mapped_T"].apply(lambda t: t[1])
+            g_m["Mutu_L"] = g_m["Mapped_T"].apply(lambda t: t[2])
+            grp_i = g_m.groupby(["INT_Proyek_L", "Kode_Mat_L", "Mutu_L", "BB_Name"], as_index=False).agg(
+                Real_Q=("Quantity withdrawn (EINHEIT)", "sum"),
+                Real_Rp=("Value Withdrawn (WAERS)", "sum"),
+            )
+            for _, ir in grp_i.iterrows():
+                by_item[(ir["INT_Proyek_L"], ir["Kode_Mat_L"], ir["Mutu_L"], ir["BB_Name"])] = (
+                    float(ir["Real_Q"]),
+                    float(ir["Real_Rp"]),
                 )
-        for idx_g, o_val in zip(g.index, g["Order_C"]):
-            pj_inf = op_proj_series.loc[idx_g]
-            k_m_inf, mt_inf = proj_default_mat.get(pj_inf, ("", ""))
-            ord_to_item[o_val] = (pj_inf, k_m_inf, mt_inf)
 
-    g["Mapped_Tuple"] = g["Order_C"].map(ord_to_item)
-    g_linked = g[g["Mapped_Tuple"].notna()].copy()
-    if g_linked.empty:
-        return by_item, {k: tuple(v) for k, v in by_bb.items()}, 0
-
-    g_linked["INT_Proyek_L"] = g_linked["Mapped_Tuple"].apply(lambda t: t[0])
-    g_linked["Kode_Mat_L"] = g_linked["Mapped_Tuple"].apply(lambda t: t[1])
-    g_linked["Mutu_L"] = g_linked["Mapped_Tuple"].apply(lambda t: t[2])
-
-    grp_item = g_linked.groupby(["INT_Proyek_L", "Kode_Mat_L", "Mutu_L", "BB_Name"], as_index=False).agg(
-        Real_Q=("Quantity withdrawn (EINHEIT)", "sum"),
-        Real_Rp=("Value Withdrawn (WAERS)", "sum"),
-    )
-    for _, gr in grp_item.iterrows():
-        key_full = (gr["INT_Proyek_L"], gr["Kode_Mat_L"], gr["Mutu_L"], gr["BB_Name"])
-        rq_v = float(gr["Real_Q"])
-        rrp_v = float(gr["Real_Rp"])
-        by_item[key_full] = (rq_v, rrp_v)
-        if gr["BB_Name"] in by_bb:
-            by_bb[gr["BB_Name"]][0] += rq_v
-            by_bb[gr["BB_Name"]][1] += rrp_v
-
-    return by_item, {k: tuple(v) for k, v in by_bb.items()}, int(g_linked["Order_C"].nunique())
+    linked_cnt = int(g["Order_C"].nunique()) if "Order_C" in g.columns else 0
+    return by_item, {k: tuple(v) for k, v in by_bb.items()}, linked_cnt
 
 def compute_eval_bb(p_sub_df, gi_all_df, d_start, d_end):
     if p_sub_df.empty:
@@ -1980,6 +1950,8 @@ with tab_eva_bb:
 
         sel_proj_bb_pp = st.multiselect("🔍 Filter Proyek — Evaluasi Per Proyek:", options=all_projects, default=all_projects, key="flt_proj_bb_pp") or all_projects
         det_bb_pp, ord_linked_cnt = compute_eval_bb(p_bb[p_bb["INT_Proyek_BB"].isin(sel_proj_bb_pp)], df_gi, bbd1, bbd2)
+        _, gi_order_bb_map, _ = map_gi_order_to_prod(p_bb[p_bb["INT_Proyek_BB"].isin(sel_proj_bb_pp)], df_gi, bbd1, bbd2)
+        tot_real_periode_bb = sum(v[1] for v in gi_order_bb_map.values())
 
         st.markdown("### Evaluasi Pemakaian Bahan Baku Rencana Vs Realisasi Per Proyek")
         if det_bb_pp.empty:
@@ -1987,11 +1959,10 @@ with tab_eva_bb:
         else:
             vol_u = det_bb_pp.drop_duplicates(subset=["INT Proyek", "Kode Material", "Mutu Produk"])["Vol. Prod (m³)"].sum()
             r_rp_pp = det_bb_pp["Rencana Rp"].sum(skipna=True)
-            a_rp_pp = det_bb_pp["Realisasi Rp"].sum(skipna=True)
             k1, k2, k3, k4 = st.columns(4)
             k1.metric("Vol. Produksi Terevaluasi", format_volume(vol_u))
             k2.metric("Rencana Biaya BB (Rp)", format_rupiah(r_rp_pp))
-            k3.metric("Realisasi Biaya BB (Order)", format_rupiah(a_rp_pp))
+            k3.metric("Realisasi Biaya BB (Periode)", format_rupiah(tot_real_periode_bb))
             k4.metric("Order GI Terhubung", f"{ord_linked_cnt} Order")
 
             rows_pp, types_pp, pp_flags = [], [], []
@@ -2066,7 +2037,7 @@ with tab_eva_bb:
                 types_pp.append("subtotal")
                 r_idx_pp += 1
 
-            tot_sel_pp = a_rp_pp - r_rp_pp
+            tot_sel_pp = tot_real_periode_bb - r_rp_pp
             tot_eq_pp = det_bb_pp["Eff/ineff thdp Qty"].sum(skipna=True)
             tot_erp_pp = det_bb_pp["Eff/ineff thdp Rp"].sum(skipna=True)
 
@@ -2085,7 +2056,7 @@ with tab_eva_bb:
                 "Selisih Qty": "",
                 "Varians (%)": "",
                 "Rencana Rp": format_rupiah(r_rp_pp),
-                "Realisasi Rp": format_rupiah(a_rp_pp),
+                "Realisasi Rp": format_rupiah(tot_real_periode_bb),
                 "Selisih Rp": format_rupiah(tot_sel_pp),
                 "Status": status_efisiensi_dari_nilai(tot_sel_pp),
                 "Eff/ineff thdp Qty": format_rupiah(tot_eq_pp),
@@ -2124,7 +2095,6 @@ with tab_eva_bb:
 
         st.markdown("---")
         st.markdown("### Evaluasi Pemakaian Bahan Baku Rencana Vs Realisasi Per Material")
-        _, gi_order_bb_map, _ = map_gi_order_to_prod(p_bb[p_bb["INT_Proyek_BB"].isin(sel_proj_bb_pp)], df_gi, bbd1, bbd2)
 
         rows_mat, types_mat, mat_flags = [], [], []
         tot_r_rp_m, tot_a_rp_m, tot_eq_m, tot_erp_m = 0.0, 0.0, 0.0, 0.0
