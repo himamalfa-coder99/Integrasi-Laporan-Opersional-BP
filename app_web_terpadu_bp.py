@@ -1,18 +1,13 @@
 """
 Aplikasi Streamlit Web Terpadu: Operasional Batching Plant (app_web_terpadu_bp.py)
 Menggunakan Spreadsheet Google Sheets (via st.secrets) + Fallback Cache Lokal (.pkl) & DB_Intergrasi Operasional BP.xlsx
-Menghubungkan Input Produksi Harian ke:
-  1. Sisa Nilai Kontrak (SNK) — Cut-Off Cepat Bulanan Sep s.d Des 2026 + Sisa Waktu & Status Akurat
-  2. Produksi Bulanan
-  3. Saldo WIP (Periode + Saldo WIP Bulanan Bergulir Sep s.d Des 2026)
-  4. Evaluasi PPIC (Eva. Ra vs Ri BB berbasis relasi Order + Eva. Ra vs Ri Solar)
-  5. Edit Master & Data Sumber (Sinkron ke Google Sheets + Cache Lokal)
+Format Tanggal di seluruh Google Sheets otomatis diseragamkan ke DD/MM/YYYY mengikuti Excel.
 """
 
 import streamlit as st
 import pandas as pd
 import numpy as np
-from datetime import date
+from datetime import date, datetime
 import io
 import os
 import json
@@ -157,8 +152,8 @@ def parse_num_id(series):
 def parse_date_safe(series):
     """
     Membaca tanggal secara aman tanpa tertukar DD/MM vs MM/DD:
-    1. Jika format berawalan YYYY-MM-DD (ISO / Google Sheets), pakai format='%Y-%m-%d'.
-    2. Jika bukan ISO (misal DD/MM/YYYY dari Excel Indonesia), pakai dayfirst=True.
+    1. Jika string berawalan YYYY-MM-DD (ISO), pakai format='%Y-%m-%d'.
+    2. Jika format DD/MM/YYYY atau objek datetime/date dari Excel/Google Sheets, pakai dayfirst=True.
     """
     if series is None or len(series) == 0:
         return pd.Series([], dtype="object")
@@ -174,6 +169,21 @@ def parse_date_safe(series):
             series.loc[~iso_mask], dayfirst=True, format="mixed", errors="coerce"
         )
     return res.dt.date
+
+def format_cell_for_gsheet(val):
+    """Mengonversi objek date/datetime maupun string tanggal ISO menjadi DD/MM/YYYY saat ditulis ke Google Sheets."""
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return ""
+    if isinstance(val, (date, datetime, pd.Timestamp)):
+        return val.strftime("%d/%m/%Y")
+    s = str(val).strip()
+    if len(s) >= 10 and s[4:5] == "-" and s[7:8] == "-" and s[:4].isdigit():
+        try:
+            dt_obj = datetime.strptime(s[:10], "%Y-%m-%d")
+            return dt_obj.strftime("%d/%m/%Y")
+        except Exception:
+            pass
+    return s
 
 def save_local(df, filepath):
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -235,14 +245,12 @@ def save_to_gsheet(df, ws_name, fallback_pkl):
             d_out = df.copy()
             for c in d_out.columns:
                 if pd.api.types.is_datetime64_any_dtype(d_out[c]):
-                    d_out[c] = d_out[c].dt.strftime("%Y-%m-%d")
+                    d_out[c] = d_out[c].dt.strftime("%d/%m/%Y")
                 else:
-                    d_out[c] = d_out[c].apply(
-                        lambda v: v.isoformat() if hasattr(v, "isoformat") else ("" if pd.isna(v) else v)
-                    )
+                    d_out[c] = d_out[c].apply(format_cell_for_gsheet)
             ws.clear()
             rows = [list(d_out.columns)] + d_out.values.tolist()
-            ws.update(rows)
+            ws.update(rows, value_input_option="RAW")
         except Exception as e:
             st.error(f"Gagal sinkron ke Google Sheets ({ws_name}): {e}")
 
@@ -545,7 +553,7 @@ def read_uploaded_table(uploaded_file, preferred_sheet=None):
     return pd.read_excel(uploaded_file, sheet_name=sheet)
 
 # ==========================================
-# 3. NORMALISASI DATA (PAKAI parse_date_safe)
+# 3. NORMALISASI DATA (DD/MM/YYYY SAFE)
 # ==========================================
 def normalize_master_1(df):
     if df is None or df.empty:
@@ -825,7 +833,7 @@ for fid_k in ["fid_m1", "fid_m2", "fid_sa", "fid_pr", "fid_pg", "fid_gi", "fid_s
 # ==========================================
 st.sidebar.title("Kontrol Operasional BP")
 if has_gsheets_config():
-    st.sidebar.success("☁️ Terhubung ke Google Sheets")
+    st.sidebar.success("☁️ Terhubung ke Google Sheets (DD/MM/YYYY)")
 else:
     st.sidebar.info("💾 Mode Cache Lokal (.pkl)")
 
@@ -843,7 +851,7 @@ with st.sidebar.expander("📤 Upload / Ganti Berkas Excel", expanded=False):
             st.session_state.df_m1 = df_new
             save_to_gsheet(df_new, WS_MASTER_WIP, FILE_MASTER_WIP)
             st.session_state.fid_m1 = fid
-            st.success("✓ Master WIP tersimpan")
+            st.success("✓ Master WIP tersimpan (DD/MM/YYYY)")
 
     up_m2 = st.file_uploader("2. Master Alat Solar (.xlsx/.csv)", type=["xlsx", "xls", "csv"], key="up_m2")
     if up_m2 is not None:
@@ -853,7 +861,7 @@ with st.sidebar.expander("📤 Upload / Ganti Berkas Excel", expanded=False):
             st.session_state.df_m2 = df_new
             save_to_gsheet(df_new, WS_MASTER_BB_SOLAR, FILE_MASTER_BB_SOLAR)
             st.session_state.fid_m2 = fid
-            st.success("✓ Master Solar tersimpan")
+            st.success("✓ Master Solar tersimpan (DD/MM/YYYY)")
 
     mode_up_pr = st.radio("Mode Upload Produksi:", ["Ganti Semua", "Tambah (Akumulasi)"], index=0, key="mode_up_pr")
     up_pr = st.file_uploader("3. Data Produksi (.xlsx/.csv)", type=["xlsx", "xls", "csv"], key="up_pr")
@@ -865,7 +873,7 @@ with st.sidebar.expander("📤 Upload / Ganti Berkas Excel", expanded=False):
             st.session_state.df_pr = df_new
             save_to_gsheet(df_new, WS_PROD, FILE_PROD)
             st.session_state.fid_pr = fid
-            st.success("✓ Data Produksi tersimpan")
+            st.success("✓ Data Produksi tersimpan (DD/MM/YYYY)")
 
     mode_up_pg = st.radio("Mode Upload PGI:", ["Ganti Semua", "Tambah (Akumulasi)"], index=0, key="mode_up_pg")
     up_pg = st.file_uploader("4. Data PGI (.xlsx/.csv)", type=["xlsx", "xls", "csv"], key="up_pg")
@@ -877,7 +885,7 @@ with st.sidebar.expander("📤 Upload / Ganti Berkas Excel", expanded=False):
             st.session_state.df_pg = df_new
             save_to_gsheet(df_new, WS_PGI, FILE_PGI)
             st.session_state.fid_pg = fid
-            st.success("✓ Data PGI tersimpan")
+            st.success("✓ Data PGI tersimpan (DD/MM/YYYY)")
 
     up_gi = st.file_uploader("5. Data Pemakaian BB / GI (.xlsx/.csv)", type=["xlsx", "xls", "csv"], key="up_gi")
     if up_gi is not None:
@@ -887,7 +895,7 @@ with st.sidebar.expander("📤 Upload / Ganti Berkas Excel", expanded=False):
             st.session_state.df_gi = df_new
             save_to_gsheet(df_new, WS_GI, FILE_GI)
             st.session_state.fid_gi = fid
-            st.success("✓ Data Pemakaian BB tersimpan")
+            st.success("✓ Data Pemakaian BB tersimpan (DD/MM/YYYY)")
 
     up_sl = st.file_uploader("6. Data Pemakaian Solar (.xlsx/.csv)", type=["xlsx", "xls", "csv"], key="up_sl")
     if up_sl is not None:
@@ -899,7 +907,7 @@ with st.sidebar.expander("📤 Upload / Ganti Berkas Excel", expanded=False):
             st.session_state.df_harsat_solar = sync_harsat_solar_bulanan(df_new, st.session_state.get("df_harsat_solar", pd.DataFrame()))
             save_to_gsheet(st.session_state.df_harsat_solar, WS_HARSAT_SOLAR, FILE_HARSAT_SOLAR)
             st.session_state.fid_sl = fid
-            st.success("✓ Data Pemakaian Solar tersimpan")
+            st.success("✓ Data Pemakaian Solar tersimpan (DD/MM/YYYY)")
 
 if ENABLE_PASSWORD:
     st.sidebar.markdown("---")
@@ -1497,7 +1505,7 @@ with st.expander("🚛 Trigger Input Produksi Harian (Otomatis Update SNK, Saldo
                 merged_pr = normalize_prod(pd.concat([st.session_state.get("df_pr", pd.DataFrame()), new_pr_row], ignore_index=True))
                 st.session_state.df_pr = merged_pr
                 save_to_gsheet(merged_pr, WS_PROD, FILE_PROD)
-                st.success("✓ Produksi harian tersimpan ke Google Sheets & memperbarui SNK, Saldo WIP, dan Evaluasi PPIC!")
+                st.success("✓ Produksi harian tersimpan ke Google Sheets (DD/MM/YYYY) & memperbarui SNK, Saldo WIP, dan Evaluasi PPIC!")
                 st.rerun()
 
 with st.expander("➕ Input Tambahan: Addendum Kontrak, PGI & Pemakaian BB (GI)", expanded=False):
@@ -1539,7 +1547,7 @@ with st.expander("➕ Input Tambahan: Addendum Kontrak, PGI & Pemakaian BB (GI)"
                     merged_g = normalize_pgi(pd.concat([st.session_state.get("df_pg", pd.DataFrame()), new_g], ignore_index=True))
                     st.session_state.df_pg = merged_g
                     save_to_gsheet(merged_g, WS_PGI, FILE_PGI)
-                    st.success("✓ PGI tersimpan!")
+                    st.success("✓ PGI tersimpan (DD/MM/YYYY)!")
                     st.rerun()
 
     with sub_f3:
@@ -1570,7 +1578,7 @@ with st.expander("➕ Input Tambahan: Addendum Kontrak, PGI & Pemakaian BB (GI)"
                 merged_gi = normalize_gi_bb(pd.concat([st.session_state.get("df_gi", pd.DataFrame()), new_gi], ignore_index=True))
                 st.session_state.df_gi = merged_gi
                 save_to_gsheet(merged_gi, WS_GI, FILE_GI)
-                st.success("✓ Pemakaian BB tersimpan!")
+                st.success("✓ Pemakaian BB tersimpan (DD/MM/YYYY)!")
                 st.rerun()
 
 # ==========================================
@@ -2378,7 +2386,7 @@ with tab_master:
             c_m1 = normalize_master_1(ed_m1)
             st.session_state.df_m1 = c_m1
             save_to_gsheet(c_m1, WS_MASTER_WIP, FILE_MASTER_WIP)
-            st.success("✓ Master WIP tersimpan ke Google Sheets!")
+            st.success("✓ Master WIP tersimpan ke Google Sheets (DD/MM/YYYY)!")
             st.rerun()
 
     with st.expander("2. Master Alat Solar", expanded=False):
@@ -2387,7 +2395,7 @@ with tab_master:
             c_m2 = normalize_master_bb_solar(ed_m2)
             st.session_state.df_m2 = c_m2
             save_to_gsheet(c_m2, WS_MASTER_BB_SOLAR, FILE_MASTER_BB_SOLAR)
-            st.success("✓ Master Solar tersimpan ke Google Sheets!")
+            st.success("✓ Master Solar tersimpan ke Google Sheets (DD/MM/YYYY)!")
             st.rerun()
 
     with st.expander("3. Stok Awal (m³)", expanded=False):
@@ -2396,7 +2404,7 @@ with tab_master:
             c_sa = normalize_stok_awal(ed_sa)
             st.session_state.df_sa = c_sa
             save_to_gsheet(c_sa, WS_STOK_AWAL, FILE_STOK_AWAL)
-            st.success("✓ Stok Awal tersimpan ke Google Sheets!")
+            st.success("✓ Stok Awal tersimpan ke Google Sheets (DD/MM/YYYY)!")
             st.rerun()
 
     with st.expander("4. Data Produksi (Termasuk Input Harian)", expanded=True):
@@ -2405,7 +2413,7 @@ with tab_master:
             c_pr = normalize_prod(ed_pr)
             st.session_state.df_pr = c_pr
             save_to_gsheet(c_pr, WS_PROD, FILE_PROD)
-            st.success("✓ Data Produksi tersimpan ke Google Sheets!")
+            st.success("✓ Data Produksi tersimpan ke Google Sheets (DD/MM/YYYY)!")
             st.rerun()
 
     with st.expander("5. Data PGI", expanded=False):
@@ -2414,7 +2422,7 @@ with tab_master:
             c_pg = normalize_pgi(ed_pg)
             st.session_state.df_pg = c_pg
             save_to_gsheet(c_pg, WS_PGI, FILE_PGI)
-            st.success("✓ Data PGI tersimpan ke Google Sheets!")
+            st.success("✓ Data PGI tersimpan ke Google Sheets (DD/MM/YYYY)!")
             st.rerun()
 
     with st.expander("6. Data Pemakaian BB (GI — Ringkasan Kolom Utama)", expanded=False):
@@ -2429,5 +2437,5 @@ with tab_master:
             save_to_gsheet(c_sl, WS_SOLAR, FILE_SOLAR)
             st.session_state.df_harsat_solar = sync_harsat_solar_bulanan(c_sl, st.session_state.get("df_harsat_solar", pd.DataFrame()))
             save_to_gsheet(st.session_state.df_harsat_solar, WS_HARSAT_SOLAR, FILE_HARSAT_SOLAR)
-            st.success("✓ Data Solar tersimpan ke Google Sheets!")
+            st.success("✓ Data Solar tersimpan ke Google Sheets (DD/MM/YYYY)!")
             st.rerun()
