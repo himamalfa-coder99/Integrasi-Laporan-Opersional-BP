@@ -113,7 +113,7 @@ EVAL_BAND_COLS = [
 ]
 
 # ==========================================
-# 2. UTILITAS FORMAT, GOOGLE SHEETS & CACHE
+# 2. UTILITAS FORMAT, TANGGAL, GSHEET & CACHE
 # ==========================================
 def clean_code(series):
     if series is None:
@@ -153,6 +153,27 @@ def parse_num_id(series):
             return np.nan
 
     return series.apply(_conv)
+
+def parse_date_safe(series):
+    """
+    Membaca tanggal secara aman tanpa tertukar DD/MM vs MM/DD:
+    1. Jika format berawalan YYYY-MM-DD (ISO / Google Sheets), pakai format='%Y-%m-%d'.
+    2. Jika bukan ISO (misal DD/MM/YYYY dari Excel Indonesia), pakai dayfirst=True.
+    """
+    if series is None or len(series) == 0:
+        return pd.Series([], dtype="object")
+    s = series.astype(str).str.strip()
+    iso_mask = s.str.match(r"^\d{4}-\d{2}-\d{2}")
+    res = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+    if iso_mask.any():
+        res.loc[iso_mask] = pd.to_datetime(
+            s.loc[iso_mask].str.slice(0, 10), format="%Y-%m-%d", errors="coerce"
+        )
+    if (~iso_mask).any():
+        res.loc[~iso_mask] = pd.to_datetime(
+            series.loc[~iso_mask], dayfirst=True, format="mixed", errors="coerce"
+        )
+    return res.dt.date
 
 def save_local(df, filepath):
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -524,7 +545,7 @@ def read_uploaded_table(uploaded_file, preferred_sheet=None):
     return pd.read_excel(uploaded_file, sheet_name=sheet)
 
 # ==========================================
-# 3. NORMALISASI DATA
+# 3. NORMALISASI DATA (PAKAI parse_date_safe)
 # ==========================================
 def normalize_master_1(df):
     if df is None or df.empty:
@@ -629,9 +650,7 @@ def normalize_prod(df):
         if c in d.columns:
             d[c] = clean_code(d[c])
     if "Confirmed finish date" in d.columns:
-        d["Confirmed finish date"] = pd.to_datetime(
-            d["Confirmed finish date"], dayfirst=True, format="mixed", errors="coerce"
-        ).dt.date
+        d["Confirmed finish date"] = parse_date_safe(d["Confirmed finish date"])
         d = d.dropna(subset=["Confirmed finish date"]).copy()
     if "Confirmed Yield Quantity (GMEIN)" in d.columns:
         d["Confirmed Yield Quantity (GMEIN)"] = parse_num_id(d["Confirmed Yield Quantity (GMEIN)"]).fillna(0.0)
@@ -649,9 +668,7 @@ def normalize_pgi(df):
         if c in d.columns:
             d[c] = clean_code(d[c])
     if "Posting Date" in d.columns:
-        d["Posting Date"] = pd.to_datetime(
-            d["Posting Date"], dayfirst=True, format="mixed", errors="coerce"
-        ).dt.date
+        d["Posting Date"] = parse_date_safe(d["Posting Date"])
         d = d.dropna(subset=["Posting Date"]).copy()
     if "Qty in unit of entry" in d.columns:
         d["Qty in unit of entry"] = parse_num_id(d["Qty in unit of entry"]).fillna(0.0)
@@ -682,9 +699,7 @@ def normalize_gi_bb(df):
     has_mat = d["Material"].ne("") if "Material" in d.columns else pd.Series(False, index=d.index)
     d = d[has_desc | has_mat].copy()
     if "Requirement date" in d.columns:
-        d["Requirement date"] = pd.to_datetime(
-            d["Requirement date"], dayfirst=True, format="mixed", errors="coerce"
-        ).dt.date
+        d["Requirement date"] = parse_date_safe(d["Requirement date"])
     for c in ["Requirement quantity (EINHEIT)", "Quantity withdrawn (EINHEIT)", "Value Withdrawn (WAERS)"]:
         if c in d.columns:
             d[c] = parse_num_id(d[c]).fillna(0.0)
@@ -696,7 +711,7 @@ def normalize_data_solar(df):
     d = df.copy()
     d.columns = [str(c).strip() for c in d.columns]
     if "Tanggal" in d.columns:
-        d["Tanggal"] = pd.to_datetime(d["Tanggal"], dayfirst=True, format="mixed", errors="coerce").dt.date
+        d["Tanggal"] = parse_date_safe(d["Tanggal"])
         d = d.dropna(subset=["Tanggal"]).copy()
     for c in ["No. Unit", "Tipe Alat"]:
         if c in d.columns:
@@ -917,7 +932,7 @@ if not df_m1.empty:
         None
     )
     if selesai_col:
-        parsed_end = pd.to_datetime(df_m1[selesai_col], dayfirst=True, format="mixed", errors="coerce").dt.date
+        parsed_end = parse_date_safe(df_m1[selesai_col])
         df_m1["Tgl. Selesai"] = parsed_end.fillna(date(2026, 12, 31))
     else:
         default_end_by_proj = {
