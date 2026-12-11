@@ -107,6 +107,13 @@ EVAL_BAND_COLS = [
     "Selisih Qty", "Selisih Rp", "Status", "Eff/ineff thdp Qty", "Eff/ineff thdp Rp"
 ]
 
+VOL_1DEC_COLS = {
+    "Confirmed Yield Quantity (GMEIN)",
+    "Qty in unit of entry",
+    "Vol. Kontrak (m3)",
+    "Stok Awal (m³)",
+}
+
 # ==========================================
 # 2. UTILITAS FORMAT, TANGGAL, GSHEET & CACHE
 # ==========================================
@@ -151,24 +158,58 @@ def parse_num_id(series):
 
 def parse_date_safe(series):
     """
-    Membaca tanggal secara aman tanpa tertukar DD/MM vs MM/DD:
-    1. Jika string berawalan YYYY-MM-DD (ISO), pakai format='%Y-%m-%d'.
-    2. Jika format DD/MM/YYYY atau objek datetime/date dari Excel/Google Sheets, pakai dayfirst=True.
+    Membaca tanggal secara aman tanpa OutOfBoundsDatetime:
+    - Mendukung '7/12' (D/M -> otomatis tahun 2026), '8/12/26' (D/M/YY), '06/12/2026' (DD/MM/YYYY), dan '2026-12-06'.
+    - Mengembalikan Series bertipe object berisi datetime.date atau None.
     """
     if series is None or len(series) == 0:
-        return pd.Series([], dtype="object")
-    s = series.astype(str).str.strip()
-    iso_mask = s.str.match(r"^\d{4}-\d{2}-\d{2}")
-    res = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
-    if iso_mask.any():
-        res.loc[iso_mask] = pd.to_datetime(
-            s.loc[iso_mask].str.slice(0, 10), format="%Y-%m-%d", errors="coerce"
-        )
-    if (~iso_mask).any():
-        res.loc[~iso_mask] = pd.to_datetime(
-            series.loc[~iso_mask], dayfirst=True, format="mixed", errors="coerce"
-        )
-    return res.dt.date
+        return pd.Series([], index=getattr(series, "index", None), dtype=object)
+
+    out_vals = []
+    for raw_v in series.tolist():
+        if raw_v is None or (isinstance(raw_v, float) and np.isnan(raw_v)):
+            out_vals.append(None)
+            continue
+        if isinstance(raw_v, (date, datetime, pd.Timestamp)):
+            if pd.isna(raw_v):
+                out_vals.append(None)
+                continue
+            dt_obj = raw_v.date() if isinstance(raw_v, (datetime, pd.Timestamp)) else raw_v
+            out_vals.append(dt_obj if 1900 <= dt_obj.year <= 2100 else None)
+            continue
+
+        s = str(raw_v).strip()
+        if not s or s.lower() in {"nan", "nat", "none", "-", ""}:
+            out_vals.append(None)
+            continue
+
+        dt_res = None
+        try:
+            if len(s) >= 10 and s[4:5] == "-" and s[7:8] == "-" and s[:4].isdigit():
+                yr_i = int(s[:4])
+                if 1900 <= yr_i <= 2100:
+                    dt_res = datetime.strptime(s[:10], "%Y-%m-%d").date()
+            elif "/" in s:
+                parts = [p.strip() for p in s.split(" ")[0].split("/")]
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    d_i, m_i, y_i = int(parts[0]), int(parts[1]), 2026
+                    dt_res = date(y_i, m_i, d_i)
+                elif len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit():
+                    d_i, m_i, y_i = int(parts[0]), int(parts[1]), int(parts[2])
+                    if y_i < 100:
+                        y_i += 2000
+                    if 1900 <= y_i <= 2100:
+                        dt_res = date(y_i, m_i, d_i)
+            if dt_res is None:
+                p_ts = pd.to_datetime(s, dayfirst=True, errors="coerce")
+                if pd.notna(p_ts) and 1900 <= int(p_ts.year) <= 2100:
+                    dt_res = p_ts.date()
+        except Exception:
+            dt_res = None
+
+        out_vals.append(dt_res)
+
+    return pd.Series(out_vals, index=series.index, dtype=object)
 
 def format_cell_for_gsheet(val):
     """Mengonversi objek date/datetime maupun string tanggal ISO menjadi DD/MM/YYYY saat ditulis ke Google Sheets."""
@@ -246,6 +287,9 @@ def save_to_gsheet(df, ws_name, fallback_pkl):
             for c in d_out.columns:
                 if pd.api.types.is_datetime64_any_dtype(d_out[c]):
                     d_out[c] = d_out[c].dt.strftime("%d/%m/%Y")
+                elif c in VOL_1DEC_COLS:
+                    nums = parse_num_id(d_out[c])
+                    d_out[c] = nums.apply(lambda v: f"{float(v):.1f}" if pd.notna(v) else "")
                 else:
                     d_out[c] = d_out[c].apply(format_cell_for_gsheet)
             ws.clear()
