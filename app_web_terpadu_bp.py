@@ -560,9 +560,12 @@ def normalize_master_1(df):
         return pd.DataFrame()
     d = df.copy()
     d.columns = [str(c).strip() for c in d.columns]
-    for c in ["Nama Customer", "INT Proyek", "Nama Proyek", "Mutu Produk", "Kode Material", "Kode Sales Order"]:
+    for c in ["Nama Customer", "INT Proyek", "Nama Proyek", "No Kontrak", "Mutu Produk", "Kode Material", "Kode Sales Order"]:
         if c in d.columns:
             d[c] = clean_code(d[c])
+    for dt_c in ["Tgl Kontrak", "Tgl Mulai", "Tgl Selesai"]:
+        if dt_c in d.columns:
+            d[dt_c] = parse_date_safe(d[dt_c])
     num_cols = [
         "No.", "Vol. Kontrak (m3)", "Harga Satuan (Rp)", "Harga Satuan COGM (Rp)",
         "Semen Tipe 1 (Kg)", "Pasir 1 (M3)", "Split 1/2 (M3)",
@@ -931,17 +934,18 @@ df_gi = normalize_gi_bb(st.session_state.get("df_gi", pd.DataFrame()))
 df_sl = normalize_data_solar(st.session_state.get("df_sl", pd.DataFrame()))
 
 if not df_m1.empty:
+    if "No Kontrak" not in df_m1.columns:
+        df_m1["No Kontrak"] = ""
+    df_m1["No Kontrak"] = clean_code(df_m1["No Kontrak"])
     df_m1["Key_SO_MAT"] = df_m1["Kode Sales Order"] + "_" + df_m1["Kode Material"]
     df_m1["Nilai Kontrak (Rp)"] = parse_num_id(df_m1["Vol. Kontrak (m3)"]).fillna(0.0) * parse_num_id(df_m1["Harga Satuan (Rp)"]).fillna(0.0)
-    df_m1["Tgl. Mulai"] = date(2026, 1, 1)
 
-    selesai_col = next(
-        (c for c in df_m1.columns if any(k in c.lower() for k in ["selesai", "akhir", "jatuh tempo", "end date", "exp"])),
-        None
-    )
+    mulai_col = next((c for c in df_m1.columns if c.strip().lower() in {"tgl mulai", "tgl. mulai"}), None)
+    selesai_col = next((c for c in df_m1.columns if c.strip().lower() in {"tgl selesai", "tgl. selesai"}), None)
+
+    df_m1["Tgl. Mulai"] = parse_date_safe(df_m1[mulai_col]).fillna(date(2026, 1, 1)) if mulai_col else date(2026, 1, 1)
     if selesai_col:
-        parsed_end = parse_date_safe(df_m1[selesai_col])
-        df_m1["Tgl. Selesai"] = parsed_end.fillna(date(2026, 12, 31))
+        df_m1["Tgl. Selesai"] = parse_date_safe(df_m1[selesai_col]).fillna(date(2026, 12, 31))
     else:
         default_end_by_proj = {
             "DPR 1": date(2026, 11, 30),
@@ -1210,10 +1214,13 @@ def build_snk_table_with_totals(df_full_totals, df_rows_display=None):
     for int_proj, _ in df_full_totals.groupby("INT Proyek", sort=False):
         grp_disp = df_rows_display[df_rows_display["INT Proyek"] == int_proj]
         for _, r in grp_disp.iterrows():
+            tgl_mulai_str = pd.to_datetime(r["Tgl. Mulai"]).strftime("%d/%m/%Y") if pd.notna(r.get("Tgl. Mulai")) else ""
+            tgl_selesai_str = pd.to_datetime(r["Tgl. Selesai"]).strftime("%d/%m/%Y") if pd.notna(r.get("Tgl. Selesai")) else ""
             rows_out.append({
                 "INT Proyek": str(r.get("INT Proyek", "")),
                 "Nama Customer": str(r.get("Nama Customer", "")),
                 "Nama Proyek": str(r.get("Nama Proyek", "")),
+                "No Kontrak": str(r.get("No Kontrak", "")),
                 "Kode Sales Order": str(r.get("Kode Sales Order", "")),
                 "Kode Material": str(r.get("Kode Material", "")),
                 "Mutu Produk": str(r.get("Mutu Produk", "")),
@@ -1224,7 +1231,8 @@ def build_snk_table_with_totals(df_full_totals, df_rows_display=None):
                 "SNK (m³)": fmt_num_1(r["SNK Volume (m3)"]),
                 "SNK (Rp)": format_rupiah(r["SNK Nilai (Rp)"]),
                 "Progress": f"{r['Progress (%)']:.1f}%",
-                "Tgl. Selesai": pd.to_datetime(r["Tgl. Selesai"]).strftime("%d/%m/%Y"),
+                "Tgl. Mulai": tgl_mulai_str,
+                "Tgl. Selesai": tgl_selesai_str,
                 "Sisa Waktu": f"{int(r['Sisa_Hari'])} Hari" if r["Sisa_Hari"] >= 0 else f"Lewat {abs(int(r['Sisa_Hari']))} Hari",
                 "Status": r["Status"],
             })
@@ -1241,6 +1249,7 @@ def build_snk_table_with_totals(df_full_totals, df_rows_display=None):
             "INT Proyek": f"SUBTOTAL {int_proj}",
             "Nama Customer": "",
             "Nama Proyek": "",
+            "No Kontrak": "",
             "Kode Sales Order": "",
             "Kode Material": "",
             "Mutu Produk": f"{len(grp_disp)} Item",
@@ -1251,6 +1260,7 @@ def build_snk_table_with_totals(df_full_totals, df_rows_display=None):
             "SNK (m³)": fmt_num_1(sub_vol_snk),
             "SNK (Rp)": format_rupiah(sub_rp_snk),
             "Progress": f"{sub_prog:.1f}%",
+            "Tgl. Mulai": "",
             "Tgl. Selesai": "",
             "Sisa Waktu": "",
             "Status": "",
@@ -1268,6 +1278,7 @@ def build_snk_table_with_totals(df_full_totals, df_rows_display=None):
         "INT Proyek": "GRAND TOTAL",
         "Nama Customer": "",
         "Nama Proyek": "",
+        "No Kontrak": "",
         "Kode Sales Order": "",
         "Kode Material": "",
         "Mutu Produk": f"{len(df_rows_display)} Item",
@@ -1278,6 +1289,7 @@ def build_snk_table_with_totals(df_full_totals, df_rows_display=None):
         "SNK (m³)": fmt_num_1(gt_vol_snk),
         "SNK (Rp)": format_rupiah(gt_rp_snk),
         "Progress": f"{gt_prog:.1f}%",
+        "Tgl. Mulai": "",
         "Tgl. Selesai": "",
         "Sisa Waktu": "",
         "Status": "",
@@ -1633,9 +1645,11 @@ with tab_snk:
             snk_cutoff = st.date_input("Cut-Off Realisasi SNK", key="t1_end")
 
         all_cols_snk = [
-            "INT Proyek", "Nama Customer", "Nama Proyek", "Kode Sales Order", "Kode Material", "Mutu Produk",
-            "Harga Satuan (Rp)", "Nilai Kontrak (Rp)", "Vol. Kontrak (m³)", "Realisasi (m³)", "SNK (m³)", "SNK (Rp)",
-            "Progress", "Tgl. Selesai", "Sisa Waktu", "Status"
+            "INT Proyek", "Nama Customer", "Nama Proyek", "No Kontrak",
+            "Kode Sales Order", "Kode Material", "Mutu Produk",
+            "Harga Satuan (Rp)", "Nilai Kontrak (Rp)", "Vol. Kontrak (m³)",
+            "Realisasi (m³)", "SNK (m³)", "SNK (Rp)", "Progress",
+            "Tgl. Mulai", "Tgl. Selesai", "Sisa Waktu", "Status"
         ]
         default_hide_snk = {"Nama Proyek"}
         with c_s3:
@@ -1643,7 +1657,7 @@ with tab_snk:
             with st.popover("👁️ Atur Kolom", use_container_width=True):
                 vis_cols_snk = [c for c in all_cols_snk if st.checkbox(c, value=(c not in default_hide_snk), key=f"chk_snk_{c}")]
         if not vis_cols_snk:
-            vis_cols_snk = ["INT Proyek", "Kode Sales Order", "Kode Material", "Mutu Produk", "Vol. Kontrak (m³)", "Realisasi (m³)", "SNK (m³)", "SNK (Rp)", "Status"]
+            vis_cols_snk = ["INT Proyek", "No Kontrak", "Kode Sales Order", "Kode Material", "Mutu Produk", "Vol. Kontrak (m³)", "Realisasi (m³)", "SNK (m³)", "SNK (Rp)", "Tgl. Mulai", "Tgl. Selesai", "Status"]
 
         sel_proj_snk = st.multiselect("🔍 Filter Proyek SNK:", options=snk_projects, default=snk_projects, key="flt_proj_snk") or snk_projects
         hide_over = st.toggle("🙈 Hide Baris Status OVER", value=False, key="tgl_hide_over")
